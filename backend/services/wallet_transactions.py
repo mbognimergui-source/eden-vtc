@@ -187,13 +187,16 @@ class Wallet_transactionsService:
         limit: int = 20, 
         query_dict: Optional[Dict[str, Any]] = None,
         sort: Optional[str] = None,
+        passenger_ids: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        """Get paginated list of wallet_transactionss"""
+        """Get paginated list of wallet_transactionss, restricted to `passenger_ids` when given"""
         try:
             # Collect filter conditions once and reuse them for both the windowed
             # page query and the empty-page fallback count, so a list call costs a
             # single DB round-trip in the common (non-empty) case.
             conditions = []
+            if passenger_ids is not None:
+                conditions.append(Wallet_transactions.passenger_id.in_(passenger_ids))
             if query_dict:
                 for field, value in query_dict.items():
                     if hasattr(Wallet_transactions, field):

@@ -37,6 +37,9 @@ La zone actuellement desservie est limitée à Douala dans un rayon de 35 km. Le
   - Règlement de dette en mode réel : la dette ne baisse qu'après confirmation d'Orange Money, ou après validation d'espèces par un administrateur ou un agent (page `/guichet`, numéro de reçu unique).
   - Dès que `PAYMENT_LIVE_MODE` est activé, toute simulation est refusée, même si aucun fournisseur n'est configuré. Sans ce drapeau, les règlements sont simulés et préfixés `[TEST]` : ne jamais laisser une instance publique dans ce mode.
   - Le solde et la dette ne sont pas modifiables par l'API CRUD des passagers.
+  - La caisse ne contient que l'argent reçu : une course y entre pour la somme débitée du portefeuille, et une dette une seule fois, à son règlement (paiement direct ou rechargement).
+  - Les comptes, le journal et les alertes de caisse sont réservés aux administrateurs ; chaque passager ne lit que son propre historique de portefeuille.
+  - `GET /api/v1/cash-register/summary` renvoie `uncollected_ride_credits` : montant maximal compté en trop par les courses à crédit enregistrées avant cette règle. L'indicateur est en lecture seule ; toute correction du solde reste une décision de l'administrateur. Les dettes réglées par rechargement avant cette règle sont à en déduire.
   - Intégration MTN MoMo non encore branchée (refusée en mode réel).
 - **Administration et sécurité**
   - Authentification JWT applicative conservée.

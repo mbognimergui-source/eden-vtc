@@ -8,7 +8,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
@@ -22,7 +22,14 @@ from routers.orange_money_payment import MAX_TOPUP_AMOUNT, MIN_TOPUP_AMOUNT, sta
 from routers.payment_config import payment_live_requested
 from schemas.auth import UserResponse
 from services.orange_money import to_local_msisdn
-from services.wallet import apply_debt_payment, apply_topup, get_or_create_account, lock_passenger, record_transaction
+from services.wallet import (
+    apply_debt_payment,
+    apply_topup,
+    charge_ride,
+    get_or_create_account,
+    lock_passenger,
+    record_transaction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +105,7 @@ async def get_accounts(
                     "type": "caisse",
                     "label": caisse.label,
                     "balance": caisse.balance,
-                    "description": "Recettes reversées après validation des commandes",
+                    "description": "Argent reçu : courses débitées et dettes réglées",
                     "last_updated_reason": caisse.last_updated_reason,
                     "updated_at": str(caisse.updated_at) if caisse.updated_at else None,
                 },
@@ -210,7 +217,8 @@ async def validate_ride_payment(
     débite un passenger_id et un montant arbitraires, jamais accessible aux
     passagers eux-mêmes.
     → Débite le wallet du passager (compte encours diminue)
-    → Crédite le compte caisse (recette validée)
+    → Crédite le compte caisse du montant débité ; le reste devient une dette,
+      qui n'entrera en caisse qu'à son règlement
     C'est le transfert encours → caisse.
     """
     try:
@@ -218,76 +226,25 @@ async def validate_ride_payment(
             raise HTTPException(status_code=400, detail="Le montant doit être positif")
 
         # Get passenger
-        passenger_result = await db.execute(
-            select(Passengers).where(Passengers.id == data.passenger_id)
-        )
-        passenger = passenger_result.scalar_one_or_none()
+        passenger = await lock_passenger(db, Passengers.id == data.passenger_id)
         if not passenger:
             raise HTTPException(status_code=404, detail="Passager introuvable")
 
-        # Get ride
+        # Get ride (relue sous verrou : deux validations simultanées ne facturent pas deux fois)
         ride_result = await db.execute(
-            select(Rides).where(Rides.id == data.ride_id)
+            select(Rides).where(Rides.id == data.ride_id).with_for_update().execution_options(populate_existing=True)
         )
         ride = ride_result.scalar_one_or_none()
         if not ride:
             raise HTTPException(status_code=404, detail="Course introuvable")
 
-        # Debit passenger wallet
-        wallet_balance = passenger.wallet_balance or 0
-        actual_debit = min(data.amount, wallet_balance)
-        debt_amount = data.amount - actual_debit
+        # Même règle que la fin de course : une course ne se facture qu'une fois
+        if ride.payment_status in ("paid", "debt"):
+            raise HTTPException(status_code=409, detail="Cette course a déjà été facturée.")
 
-        passenger.wallet_balance = wallet_balance - actual_debit
-        if debt_amount > 0:
-            passenger.has_pending_debt = True
-            passenger.debt_amount = (passenger.debt_amount or 0) + debt_amount
-
-        # Update ride payment status
+        charge = await charge_ride(db, passenger, data.ride_id, data.amount)
         ride.final_price = data.amount
-        ride.payment_status = "paid" if debt_amount == 0 else "debt"
-
-        # Debit encours account (money leaves client wallets)
-        encours = await get_or_create_account(db, "encours")
-        encours.balance = max(0, (encours.balance or 0) - actual_debit)
-        encours.last_updated_reason = f"Paiement course #{data.ride_id}"
-
-        # Credit caisse account (revenue validated)
-        caisse = await get_or_create_account(db, "caisse")
-        caisse.balance = (caisse.balance or 0) + data.amount
-        caisse.last_updated_reason = f"Recette course #{data.ride_id}"
-
-        # Record wallet debit transaction
-        wallet_txn = Wallet_transactions(
-            passenger_id=data.passenger_id,
-            amount=actual_debit,
-            type="debit",
-            reference=f"RIDE-{data.ride_id}",
-            description=f"Paiement course #{data.ride_id} - {data.amount} FCFA",
-        )
-        db.add(wallet_txn)
-
-        # Record cash register transactions
-        await record_transaction(
-            db,
-            account_type="encours",
-            operation="debit",
-            amount=actual_debit,
-            description=f"Débit wallet pour course #{data.ride_id}",
-            balance_after=encours.balance,
-            ride_id=data.ride_id,
-            passenger_id=data.passenger_id,
-        )
-        await record_transaction(
-            db,
-            account_type="caisse",
-            operation="credit",
-            amount=data.amount,
-            description=f"Recette validée course #{data.ride_id}",
-            balance_after=caisse.balance,
-            ride_id=data.ride_id,
-            passenger_id=data.passenger_id,
-        )
+        ride.payment_status = "paid" if charge["debt"] == 0 else "debt"
 
         await db.commit()
 
@@ -295,11 +252,11 @@ async def validate_ride_payment(
             "success": True,
             "message": f"Paiement de {data.amount} FCFA validé pour la course #{data.ride_id}",
             "ride_id": data.ride_id,
-            "amount_debited": actual_debit,
-            "debt_created": debt_amount,
+            "amount_debited": charge["debited"],
+            "debt_created": charge["debt"],
             "wallet_balance": passenger.wallet_balance,
-            "encours_balance": encours.balance,
-            "caisse_balance": caisse.balance,
+            "encours_balance": charge["encours_balance"],
+            "caisse_balance": charge["caisse_balance"],
         }
     except HTTPException:
         raise
@@ -592,7 +549,7 @@ async def simulate_topup(
     if not passenger:
         raise HTTPException(status_code=404, detail="Passager introuvable")
 
-    new_balance = apply_topup(passenger, data.amount)
+    new_balance = await apply_topup(db, passenger, data.amount, simulated=True)
     db.add(
         Wallet_transactions(
             passenger_id=passenger.id,
@@ -706,12 +663,42 @@ async def get_summary(
         )
         today_revenue = today_revenue_result.scalar() or 0
 
+        # Avant la règle « la caisse ne reçoit que l'argent débité », une course
+        # à crédit entrait en caisse pour son prix entier. L'écart entre crédits
+        # caisse et débits portefeuille des courses mesure ce surplus ; il est
+        # nul pour les courses facturées depuis. Lecture seule : rien n'est corrigé.
+        gap_result = await db.execute(
+            select(
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                (Cash_register_transactions.account_type == "caisse")
+                                & (Cash_register_transactions.operation == "credit")
+                                & Cash_register_transactions.description.like("Recette%"),
+                                Cash_register_transactions.amount,
+                            ),
+                            (
+                                (Cash_register_transactions.account_type == "encours")
+                                & (Cash_register_transactions.operation == "debit"),
+                                -Cash_register_transactions.amount,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                )
+            ).where(Cash_register_transactions.ride_id.is_not(None))
+        )
+        uncollected_ride_credits = max(0, gap_result.scalar() or 0)
+
         return {
             "encours": real_encours,
             "caisse": caisse.balance,
             "total_fonds": real_encours + caisse.balance,
             "today_transactions": today_count,
             "today_revenue": today_revenue,
+            "uncollected_ride_credits": uncollected_ride_credits,
         }
     except Exception as e:
         logger.error(f"Error getting summary: {e}")

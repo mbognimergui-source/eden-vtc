@@ -207,7 +207,7 @@ async def _apply_confirmed_result(db: AsyncSession, payment: Orange_money_paymen
         )
         new_balance = passenger.wallet_balance or 0
     else:
-        new_balance = apply_topup(passenger, payment.amount)
+        new_balance = await apply_topup(db, passenger, payment.amount)
         db.add(
             Wallet_transactions(
                 passenger_id=passenger.id,

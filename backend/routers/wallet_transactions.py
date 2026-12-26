@@ -6,10 +6,12 @@ from datetime import datetime, date
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from dependencies.auth import get_admin_user, get_current_user
+from models.passengers import Passengers
 from schemas.auth import UserResponse
 from services.wallet_transactions import Wallet_transactionsService
 
@@ -85,6 +87,15 @@ class Wallet_transactionsBatchDeleteRequest(BaseModel):
     ids: List[int]
 
 
+async def _visible_passenger_ids(db: AsyncSession, user: UserResponse) -> Optional[List[int]]:
+    """Passagers dont l'utilisateur peut lire l'historique : tous (None) pour un
+    administrateur, les siens sinon."""
+    if user.role == "admin":
+        return None
+    result = await db.execute(select(Passengers.id).where(Passengers.user_id == str(user.id)))
+    return list(result.scalars().all())
+
+
 # ---------- Routes ----------
 @router.get("", response_model=Wallet_transactionsListResponse)
 async def query_wallet_transactionss(
@@ -114,6 +125,7 @@ async def query_wallet_transactionss(
             limit=limit,
             query_dict=query_dict,
             sort=sort,
+            passenger_ids=await _visible_passenger_ids(db, current_user),
         )
         logger.debug(f"Found {result['total']} wallet_transactionss")
         return result
@@ -137,7 +149,7 @@ async def query_wallet_transactionss_all(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(get_current_user),
 ):
-    # Query wallet_transactionss with filtering, sorting, and pagination without user limitation
+    # Alias historique de la liste : mêmes droits, chacun ne voit que ses transactions
     logger.debug(f"Querying wallet_transactionss: query={query}, sort={sort}, skip={skip}, limit={limit}, fields={fields}")
 
     service = Wallet_transactionsService(db)
@@ -154,7 +166,8 @@ async def query_wallet_transactionss_all(
             skip=skip,
             limit=limit,
             query_dict=query_dict,
-            sort=sort
+            sort=sort,
+            passenger_ids=await _visible_passenger_ids(db, current_user),
         )
         logger.debug(f"Found {result['total']} wallet_transactionss")
         return result
@@ -181,7 +194,8 @@ async def get_wallet_transactions(
     service = Wallet_transactionsService(db)
     try:
         result = await service.get_by_id(id)
-        if not result:
+        visible = await _visible_passenger_ids(db, current_user)
+        if not result or (visible is not None and result.passenger_id not in visible):
             logger.warning(f"Wallet_transactions with id {id} not found")
             raise HTTPException(status_code=404, detail="Wallet_transactions not found")
         

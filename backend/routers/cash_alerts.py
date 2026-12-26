@@ -11,7 +11,7 @@ from sqlalchemy import select, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
-from dependencies.auth import get_current_user
+from dependencies.auth import get_admin_user
 from models.cash_alerts import Cash_alerts
 from schemas.auth import UserResponse
 
@@ -78,7 +78,7 @@ async def get_alerts(
     limit: int = 50,
     offset: int = 0,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Liste des alertes de caisse (filtrable)."""
     try:
@@ -150,7 +150,7 @@ async def get_alerts(
 async def mark_alert_read(
     alert_id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Marquer une alerte comme lue."""
     try:
@@ -178,7 +178,7 @@ async def resolve_alert(
     alert_id: int,
     data: ResolveAlertRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Acquitter/résoudre une alerte."""
     try:
@@ -207,7 +207,7 @@ async def resolve_alert(
 @router.post("/alerts/read-all")
 async def mark_all_read(
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Marquer toutes les alertes comme lues."""
     try:
@@ -229,7 +229,7 @@ async def mark_all_read(
 @router.get("/stats")
 async def get_alert_stats(
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Statistiques des alertes (pour badge dans l'UI)."""
     try:
@@ -272,7 +272,7 @@ async def get_alert_stats(
 
 @router.get("/thresholds")
 async def get_thresholds(
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Retourne les seuils d'alerte actuels."""
     return {"thresholds": ALERT_THRESHOLDS}

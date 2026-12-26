@@ -14,6 +14,7 @@ Scénarios couverts :
 """
 import sys
 import os
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -356,13 +357,15 @@ class TestApplyConfirmedResult:
         épongée en premier, le reste (3000) crédite le solde."""
         passenger = FakePassenger(wallet_balance=0, has_pending_debt=True, debt_amount=2000)
         payment = FakePayment(amount=5000)
-        db = FakeDb(execute_results=[FakeUpdateResult(rowcount=1), FakeScalarResult(passenger)])
+        caisse = SimpleNamespace(balance=0)
+        db = FakeDb(execute_results=[FakeUpdateResult(rowcount=1), FakeScalarResult(passenger), FakeScalarResult(caisse)])
 
         new_balance = await omp._apply_confirmed_result(db, payment, provider_txn_id="TXN2")
 
         assert new_balance == 3000
         assert passenger.debt_amount == 0
         assert passenger.has_pending_debt is False
+        assert caisse.balance == 2000
 
     @pytest.mark.asyncio
     async def test_topup_smaller_than_debt_reduces_debt_only(self):
@@ -370,7 +373,8 @@ class TestApplyConfirmedResult:
         la dette est réduite d'autant, has_pending_debt reste vrai."""
         passenger = FakePassenger(wallet_balance=0, has_pending_debt=True, debt_amount=5000)
         payment = FakePayment(amount=1000)
-        db = FakeDb(execute_results=[FakeUpdateResult(rowcount=1), FakeScalarResult(passenger)])
+        caisse = SimpleNamespace(balance=0)
+        db = FakeDb(execute_results=[FakeUpdateResult(rowcount=1), FakeScalarResult(passenger), FakeScalarResult(caisse)])
 
         new_balance = await omp._apply_confirmed_result(db, payment, provider_txn_id="TXN3")
 
@@ -378,6 +382,7 @@ class TestApplyConfirmedResult:
         assert passenger.wallet_balance == 0
         assert passenger.debt_amount == 4000
         assert passenger.has_pending_debt is True
+        assert caisse.balance == 1000
 
     @pytest.mark.asyncio
     async def test_missing_passenger_does_not_crash(self):
