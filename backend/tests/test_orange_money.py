@@ -97,8 +97,9 @@ class FakePassenger:
 
 
 class FakePayment:
-    def __init__(self, passenger_id=1, amount=5000, pay_token="MP_TEST_TOKEN", order_id="EDENVTC-TEST1", status="pending", credited=False, payment_id=1):
+    def __init__(self, passenger_id=1, amount=5000, pay_token="MP_TEST_TOKEN", order_id="EDENVTC-TEST1", status="pending", credited=False, payment_id=1, purpose="topup"):
         self.id = payment_id
+        self.purpose = purpose
         self.passenger_id = passenger_id
         self.amount = amount
         self.pay_token = pay_token

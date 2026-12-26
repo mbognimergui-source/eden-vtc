@@ -3,21 +3,26 @@
 # Deux comptes : "encours" (soldes wallets clients) et "caisse" (recettes validées)
 # Reversement automatique à chaque validation de commande
 import logging
-from typing import Optional
+import uuid
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
 from dependencies.auth import get_current_user, get_admin_user
-from models.company_accounts import Company_accounts
 from models.cash_register_transactions import Cash_register_transactions
 from models.passengers import Passengers
 from models.wallet_transactions import Wallet_transactions
 from models.rides import Rides
+from models.user_roles import User_roles
+from routers.orange_money_payment import MAX_TOPUP_AMOUNT, MIN_TOPUP_AMOUNT, start_payment
+from routers.payment_config import payment_live_requested
 from schemas.auth import UserResponse
+from services.orange_money import to_local_msisdn
+from services.wallet import apply_debt_payment, apply_topup, get_or_create_account, lock_passenger, record_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -49,50 +54,6 @@ class ManualCashEntry(BaseModel):
     passenger_id: Optional[int] = None
 
 
-# === Helper functions ===
-
-async def get_or_create_account(db: AsyncSession, account_type: str) -> Company_accounts:
-    """Get or create a company account."""
-    result = await db.execute(
-        select(Company_accounts).where(Company_accounts.account_type == account_type)
-    )
-    account = result.scalar_one_or_none()
-    if not account:
-        account = Company_accounts(
-            account_type=account_type,
-            balance=0,
-            label=f"Compte {'des Encours' if account_type == 'encours' else 'Caisse'}",
-            last_updated_reason="Création automatique",
-        )
-        db.add(account)
-        await db.commit()
-        await db.refresh(account)
-    return account
-
-
-async def record_transaction(
-    db: AsyncSession,
-    account_type: str,
-    operation: str,
-    amount: int,
-    description: str,
-    balance_after: int,
-    ride_id: Optional[int] = None,
-    passenger_id: Optional[int] = None,
-):
-    """Record a cash register transaction."""
-    txn = Cash_register_transactions(
-        account_type=account_type,
-        operation=operation,
-        amount=amount,
-        ride_id=ride_id,
-        passenger_id=passenger_id,
-        description=description,
-        balance_after=balance_after,
-    )
-    db.add(txn)
-
-
 # === Endpoints ===
 
 @router.get("/accounts")
@@ -119,8 +80,7 @@ async def get_accounts(
         if encours.balance != real_encours:
             encours.balance = real_encours
             encours.last_updated_reason = "Synchronisation avec soldes wallets"
-            await db.commit()
-            await db.refresh(encours)
+        await db.commit()
 
         return {
             "accounts": [
@@ -186,7 +146,6 @@ async def process_topup(
 
         # Record wallet transaction
         wallet_txn = Wallet_transactions(
-            user_id=current_user.id,
             passenger_id=data.passenger_id,
             amount=data.amount,
             type="topup",
@@ -300,7 +259,6 @@ async def validate_ride_payment(
 
         # Record wallet debit transaction
         wallet_txn = Wallet_transactions(
-            user_id=current_user.id,
             passenger_id=data.passenger_id,
             amount=actual_debit,
             type="debit",
@@ -414,13 +372,45 @@ async def manual_cash_entry(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# === Schema pour paiement de dette ===
+# === Paiement de dette ===
 
 class PayDebtRequest(BaseModel):
-    """Paiement de dette par le passager (régularisation)"""
-    amount: int
-    payment_method: str = "orange_money"
-    reference: Optional[str] = None
+    """Paiement de dette demandé par le passager (régularisation)"""
+    amount: int = Field(..., gt=0)
+    payment_method: Literal["orange_money", "mtn_momo", "cash"] = "orange_money"
+
+
+class CashDebtPaymentRequest(BaseModel):
+    """Espèces reçues au guichet pour régler la dette d'un passager"""
+    passenger_id: int
+    amount: int = Field(..., gt=0)
+    receipt_number: str = Field(..., min_length=1, max_length=60)
+
+
+class SimulatedTopupRequest(BaseModel):
+    """Rechargement simulé (mode test uniquement)"""
+    amount: int = Field(..., ge=MIN_TOPUP_AMOUNT, le=MAX_TOPUP_AMOUNT)
+    payment_method: Literal["orange_money", "mtn_momo", "cash"] = "orange_money"
+
+
+async def get_cash_agent(
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+) -> UserResponse:
+    """Réserve l'encaissement d'espèces aux administrateurs et aux agents
+    (rôle « agent » attribué par un administrateur, cf. /api/v1/access)."""
+    if current_user.role == "admin":
+        return current_user
+    result = await db.execute(
+        select(User_roles.id).where(
+            User_roles.user_id == current_user.id,
+            User_roles.role.in_(("admin", "agent")),
+            User_roles.is_active.is_(True),
+        ).limit(1)
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=403, detail="Seul un administrateur ou un agent peut valider des espèces.")
+    return current_user
 
 
 @router.post("/pay-debt")
@@ -430,99 +420,197 @@ async def pay_debt(
     current_user: UserResponse = Depends(get_current_user),
 ):
     """
-    Régularisation de dette par le passager.
-    Le passager paie tout ou partie de sa dette via mobile money.
-    → Réduit la dette du passager
-    → Crédite le compte caisse (l'argent entre réellement)
-    → Enregistre la transaction wallet
-    → Réinitialise has_pending_debt si dette = 0
-    """
-    try:
-        if data.amount <= 0:
-            raise HTTPException(status_code=400, detail="Le montant doit être positif")
+    Régularisation de dette demandée par le passager.
 
-        # Get passenger for current user
-        passenger_result = await db.execute(
-            select(Passengers).where(Passengers.user_id == current_user.id)
+    La demande du passager ne prouve aucun paiement. En mode réel
+    (PAYMENT_LIVE_MODE), elle ne modifie donc jamais la dette :
+    - Orange Money : ouvre un paiement ; la dette ne baisse qu'une fois le
+      débit confirmé par Orange (cf. routers/orange_money_payment.py) ;
+    - espèces : refusé ici, validation au guichet via /pay-debt/cash ;
+    - MTN MoMo : refusé tant que l'intégration n'est pas branchée.
+
+    En mode test, le règlement est simulé et signalé comme tel partout.
+    """
+    live = payment_live_requested()
+    if live and data.payment_method == "mtn_momo":
+        raise HTTPException(status_code=400, detail="MTN MoMo n'est pas encore disponible. Utilisez Orange Money.")
+    if live and data.payment_method == "cash":
+        raise HTTPException(
+            status_code=400,
+            detail="Le paiement en espèces se fait en agence : un agent l'enregistrera après réception de l'argent.",
         )
-        passenger = passenger_result.scalar_one_or_none()
+
+    try:
+        passenger = await lock_passenger(db, Passengers.user_id == current_user.id)
         if not passenger:
             raise HTTPException(status_code=404, detail="Passager introuvable")
-
         current_debt = passenger.debt_amount or 0
         if current_debt <= 0:
             raise HTTPException(status_code=400, detail="Vous n'avez aucune dette à régulariser")
+        amount = min(data.amount, current_debt)
 
-        # Cap payment at actual debt amount
-        payment_amount = min(data.amount, current_debt)
+        if live:
+            # Libère le verrou avant les appels réseau vers Orange (rien à écrire ;
+            # un rollback expirerait `passenger`, encore utilisé ensuite).
+            await db.commit()
+            payment = await start_payment(
+                db,
+                passenger,
+                amount,
+                purpose="debt_payment",
+                description="Régularisation dette EDEN VTC",
+            )
+            return {
+                "success": True,
+                "simulated": False,
+                "status": "pending",
+                "order_id": payment.order_id,
+                "payment_amount": amount,
+                "remaining_debt": current_debt,
+                "debt_cleared": False,
+                "message": "Confirmez le paiement sur votre téléphone Orange Money. "
+                           "Votre dette sera mise à jour après confirmation.",
+            }
 
-        # Reduce debt
-        new_debt = current_debt - payment_amount
-        passenger.debt_amount = new_debt
-        passenger.has_pending_debt = new_debt > 0
-
-        # Credit caisse account (real money coming in)
-        caisse = await get_or_create_account(db, "caisse")
-        caisse.balance = (caisse.balance or 0) + payment_amount
-        caisse.last_updated_reason = f"Régularisation dette passager #{passenger.id}"
-
-        # Record wallet transaction
-        wallet_txn = Wallet_transactions(
-            user_id=current_user.id,
-            passenger_id=passenger.id,
-            amount=payment_amount,
-            type="debt_payment",
-            payment_method=data.payment_method,
-            reference=data.reference or f"DEBT-{passenger.id}-{payment_amount}",
-            description=f"Régularisation dette {payment_amount} FCFA via {data.payment_method}",
-        )
-        db.add(wallet_txn)
-
-        # Record cash register transaction
-        await record_transaction(
+        outcome = await apply_debt_payment(
             db,
-            account_type="caisse",
-            operation="credit",
-            amount=payment_amount,
-            description=f"Régularisation dette passager #{passenger.id} via {data.payment_method}",
-            balance_after=caisse.balance,
-            passenger_id=passenger.id,
+            passenger,
+            amount,
+            payment_method=data.payment_method,
+            reference=f"TEST-{uuid.uuid4().hex[:12].upper()}",
+            simulated=True,
         )
-
-        # Alert if debt fully cleared
-        try:
-            from routers.cash_alerts import create_cash_alert
-            if new_debt == 0:
-                await create_cash_alert(
-                    db,
-                    alert_type="debt_cleared",
-                    severity="info",
-                    title="Dette régularisée",
-                    message=f"Passager #{passenger.id} a régularisé sa dette de {payment_amount} FCFA",
-                    amount=payment_amount,
-                    passenger_id=passenger.id,
-                    details={"payment_method": data.payment_method, "previous_debt": current_debt},
-                )
-        except Exception as alert_err:
-            logger.warning(f"Erreur alerte debt-payment: {alert_err}")
-
         await db.commit()
-
         return {
             "success": True,
-            "message": f"Paiement de {payment_amount} FCFA effectué. "
-                       + (f"Dette restante : {new_debt} FCFA" if new_debt > 0 else "Dette entièrement régularisée !"),
-            "payment_amount": payment_amount,
-            "remaining_debt": new_debt,
-            "debt_cleared": new_debt == 0,
-            "caisse_balance": caisse.balance,
+            "simulated": True,
+            "status": "successful",
+            "message": f"Mode test : paiement de {amount} FCFA simulé, aucun argent débité.",
+            **outcome,
         }
     except HTTPException:
         raise
     except Exception as e:
         await db.rollback()
         logger.error(f"Error paying debt: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Erreur lors du paiement de la dette.")
+
+
+@router.get("/debt")
+async def find_debt_by_phone(
+    phone: str,
+    db: AsyncSession = Depends(get_db),
+    agent: UserResponse = Depends(get_cash_agent),
+):
+    """Retrouve la dette d'un passager par téléphone, pour l'encaissement au guichet."""
+    local = to_local_msisdn(phone)
+    if len(local) != 9:
+        raise HTTPException(status_code=422, detail="Numéro invalide (format attendu : 6XXXXXXXX).")
+    result = await db.execute(select(Passengers).where(Passengers.phone.in_((f"+237{local}", f"237{local}", local))))
+    return {
+        "passengers": [
+            {
+                "id": p.id,
+                "name": " ".join(filter(None, (p.first_name, p.last_name))),
+                "phone": p.phone,
+                "debt_amount": p.debt_amount or 0,
+            }
+            for p in result.scalars().all()
+        ]
+    }
+
+
+@router.post("/pay-debt/cash")
+async def validate_cash_debt_payment(
+    data: CashDebtPaymentRequest,
+    db: AsyncSession = Depends(get_db),
+    agent: UserResponse = Depends(get_cash_agent),
+):
+    """
+    Un administrateur ou un agent confirme avoir reçu des espèces : la dette
+    du passager baisse et la caisse est créditée. Le numéro de reçu est unique,
+    ce qui empêche d'enregistrer deux fois le même encaissement.
+    """
+    try:
+        passenger = await lock_passenger(db, Passengers.id == data.passenger_id)
+        if not passenger:
+            raise HTTPException(status_code=404, detail="Passager introuvable")
+        if passenger.user_id == agent.id and agent.role != "admin":
+            raise HTTPException(status_code=403, detail="Vous ne pouvez pas valider le paiement de votre propre dette.")
+
+        reference = f"CASH-{data.receipt_number.strip().upper()}"
+        if reference == "CASH-":
+            raise HTTPException(status_code=422, detail="Numéro de reçu obligatoire.")
+        duplicate = await db.execute(
+            select(Wallet_transactions.id).where(Wallet_transactions.reference == reference).limit(1)
+        )
+        if duplicate.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="Ce numéro de reçu a déjà été enregistré.")
+
+        current_debt = passenger.debt_amount or 0
+        if data.amount > current_debt:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Le montant dépasse la dette du passager ({current_debt} FCFA).",
+            )
+
+        outcome = await apply_debt_payment(
+            db,
+            passenger,
+            data.amount,
+            payment_method="cash",
+            reference=reference,
+            validated_by=agent.id,
+        )
+        await db.commit()
+        return {
+            "success": True,
+            "message": f"{data.amount} FCFA encaissés. Dette restante : {outcome['remaining_debt']} FCFA.",
+            **outcome,
+        }
+    except HTTPException:
+        await db.rollback()
+        raise
+    except Exception as e:
+        await db.rollback()
+        logger.error(f"Error validating cash debt payment: {e}")
+        raise HTTPException(status_code=500, detail="Erreur lors de l'encaissement.")
+
+
+@router.post("/simulate-topup")
+async def simulate_topup(
+    data: SimulatedTopupRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: UserResponse = Depends(get_current_user),
+):
+    """Rechargement simulé du portefeuille. Refusé dès que PAYMENT_LIVE_MODE est
+    activé, même si aucun fournisseur n'est encore configuré."""
+    if payment_live_requested():
+        raise HTTPException(status_code=403, detail="Le rechargement simulé est désactivé en mode réel.")
+
+    passenger = await lock_passenger(db, Passengers.user_id == current_user.id)
+    if not passenger:
+        raise HTTPException(status_code=404, detail="Passager introuvable")
+
+    new_balance = apply_topup(passenger, data.amount)
+    db.add(
+        Wallet_transactions(
+            passenger_id=passenger.id,
+            amount=data.amount,
+            type="topup",
+            payment_method=data.payment_method,
+            reference=f"TEST-{uuid.uuid4().hex[:12].upper()}",
+            description=f"[TEST] Rechargement simulé via {data.payment_method}",
+        )
+    )
+    await db.commit()
+    return {
+        "success": True,
+        "simulated": True,
+        "message": f"Mode test : rechargement de {data.amount} FCFA simulé, aucun argent débité.",
+        "new_balance": new_balance,
+        "remaining_debt": passenger.debt_amount or 0,
+    }
 
 
 @router.get("/transactions")

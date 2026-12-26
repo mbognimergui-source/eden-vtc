@@ -1,5 +1,5 @@
 # @File: backend/routers/orange_money_payment.py
-# @Desc: Rechargement de portefeuille via Orange Money (OMAPI Merchant Payment)
+# @Desc: Rechargement de portefeuille et règlement de dette via Orange Money (OMAPI Merchant Payment)
 """
 Paiement réel du portefeuille passager via Orange Money.
 
@@ -12,7 +12,7 @@ paiement confirmé ne crédite le portefeuille qu'une seule fois.
 
 Tant que `PAYMENT_LIVE_MODE` n'est pas activé et Orange Money configuré (cf.
 `routers/payment_config.py`), ces endpoints refusent la requête : le
-rechargement simulé côté frontend (mode démo) reste inchangé.
+rechargement simulé du mode test passe par `routers/cash_register.py`.
 """
 
 import logging
@@ -33,6 +33,7 @@ from models.passengers import Passengers
 from models.wallet_transactions import Wallet_transactions
 from schemas.auth import UserResponse
 from services import orange_money
+from services.wallet import apply_debt_payment, apply_topup, lock_passenger
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +58,10 @@ class PaymentStatusResponse(BaseModel):
     order_id: str
     status: str
     amount: int
+    purpose: str = "topup"
     credited: bool
     new_balance: Optional[int] = None
+    remaining_debt: Optional[int] = None
     failure_reason: Optional[str] = None
 
 
@@ -94,6 +97,52 @@ async def _get_passenger(db: AsyncSession, current_user: UserResponse) -> Passen
     return passenger
 
 
+async def start_payment(
+    db: AsyncSession, passenger: Passengers, amount: int, *, purpose: str, description: str
+) -> Orange_money_payments:
+    """Ouvre un paiement Orange Money et l'enregistre « pending ». Ne touche ni
+    au solde ni à la dette : seul `_apply_confirmed_result` le fait."""
+    _ensure_live_and_configured()
+
+    subscriber_msisdn = orange_money.to_local_msisdn(passenger.phone)
+    if len(subscriber_msisdn) != 9:
+        raise HTTPException(
+            status_code=422,
+            detail="Numéro de téléphone invalide pour un paiement Orange Money (format attendu : 6XXXXXXXX).",
+        )
+
+    order_id = f"EDENVTC-{uuid.uuid4().hex[:16].upper()}"
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        try:
+            pay_token = await orange_money.init_transaction(client)
+            payment_data = await orange_money.execute_payment(
+                client,
+                pay_token=pay_token,
+                subscriber_msisdn=subscriber_msisdn,
+                amount=amount,
+                order_id=order_id,
+                description=description,
+            )
+        except orange_money.OrangeMoneyError as exc:
+            logger.error("Échec du paiement Orange Money (%s) pour passager %s : %s", purpose, passenger.id, exc.message)
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    payment = Orange_money_payments(
+        passenger_id=passenger.id,
+        purpose=purpose,
+        order_id=order_id,
+        pay_token=pay_token,
+        subscriber_msisdn=subscriber_msisdn,
+        amount=amount,
+        status="pending",
+        provider_txn_id=payment_data.get("txnid"),
+    )
+    db.add(payment)
+    await db.commit()
+    return payment
+
+
 @router.post("/topup", response_model=TopupResponse)
 async def initiate_topup(
     data: TopupRequest,
@@ -113,54 +162,21 @@ async def initiate_topup(
         )
 
     passenger = await _get_passenger(db, current_user)
-    subscriber_msisdn = orange_money.to_local_msisdn(passenger.phone)
-    if len(subscriber_msisdn) != 9:
-        raise HTTPException(
-            status_code=422,
-            detail="Numéro de téléphone invalide pour un paiement Orange Money (format attendu : 6XXXXXXXX).",
-        )
-
-    order_id = f"EDENVTC-{uuid.uuid4().hex[:16].upper()}"
-
-    async with httpx.AsyncClient(timeout=20.0) as client:
-        try:
-            pay_token = await orange_money.init_transaction(client)
-            payment_data = await orange_money.execute_payment(
-                client,
-                pay_token=pay_token,
-                subscriber_msisdn=subscriber_msisdn,
-                amount=data.amount,
-                order_id=order_id,
-                description="Rechargement portefeuille EDEN VTC",
-            )
-        except orange_money.OrangeMoneyError as exc:
-            logger.error("Échec du rechargement Orange Money pour passager %s : %s", passenger.id, exc.message)
-            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-    payment = Orange_money_payments(
-        passenger_id=passenger.id,
-        purpose="topup",
-        order_id=order_id,
-        pay_token=pay_token,
-        subscriber_msisdn=subscriber_msisdn,
-        amount=data.amount,
-        status="pending",
-        provider_txn_id=payment_data.get("txnid"),
+    payment = await start_payment(
+        db, passenger, data.amount, purpose="topup", description="Rechargement portefeuille EDEN VTC"
     )
-    db.add(payment)
-    await db.commit()
 
     return TopupResponse(
-        order_id=order_id,
-        pay_token=pay_token,
+        order_id=payment.order_id,
+        pay_token=payment.pay_token,
         status="pending",
         message="Confirmez le paiement sur votre téléphone Orange Money.",
     )
 
 
 async def _apply_confirmed_result(db: AsyncSession, payment: Orange_money_payments, *, provider_txn_id: Optional[str]) -> int:
-    """Crédite le portefeuille pour un paiement confirmé SUCCESSFULL, une
-    seule fois (idempotent via `credited`). Retourne le nouveau solde.
+    """Crédite le portefeuille (ou règle la dette, selon `purpose`) pour un
+    paiement confirmé SUCCESSFULL, une seule fois (idempotent via `credited`). Retourne le nouveau solde.
 
     Réclamation atomique avant tout effet de bord : le webhook Orange et le
     polling de statut peuvent arriver quasi simultanément et tous deux lire
@@ -177,8 +193,7 @@ async def _apply_confirmed_result(db: AsyncSession, payment: Orange_money_paymen
         await db.rollback()
         return 0
 
-    passenger_result = await db.execute(select(Passengers).where(Passengers.id == payment.passenger_id))
-    passenger = passenger_result.scalar_one_or_none()
+    passenger = await lock_passenger(db, Passengers.id == payment.passenger_id)
     if not passenger:
         logger.error("Passager %s introuvable pour créditer le paiement %s", payment.passenger_id, payment.order_id)
         payment.status = "successful"
@@ -186,38 +201,23 @@ async def _apply_confirmed_result(db: AsyncSession, payment: Orange_money_paymen
         await db.commit()
         return 0
 
-    balance = passenger.wallet_balance or 0
-    debt_amount = passenger.debt_amount or 0
-    has_debt = bool(passenger.has_pending_debt) and debt_amount > 0
-
-    if has_debt:
-        if payment.amount >= debt_amount:
-            new_balance = balance + (payment.amount - debt_amount)
-            new_debt = 0
-            new_has_debt = False
-        else:
-            new_balance = balance
-            new_debt = debt_amount - payment.amount
-            new_has_debt = True
-    else:
-        new_balance = balance + payment.amount
-        new_debt = debt_amount
-        new_has_debt = False
-
-    passenger.wallet_balance = new_balance
-    passenger.debt_amount = new_debt
-    passenger.has_pending_debt = new_has_debt
-
-    db.add(
-        Wallet_transactions(
-            passenger_id=passenger.id,
-            amount=payment.amount,
-            type="topup",
-            payment_method="orange_money",
-            reference=payment.pay_token,
-            description=f"Rechargement Orange Money (order {payment.order_id})",
+    if payment.purpose == "debt_payment":
+        await apply_debt_payment(
+            db, passenger, payment.amount, payment_method="orange_money", reference=payment.order_id
         )
-    )
+        new_balance = passenger.wallet_balance or 0
+    else:
+        new_balance = apply_topup(passenger, payment.amount)
+        db.add(
+            Wallet_transactions(
+                passenger_id=passenger.id,
+                amount=payment.amount,
+                type="topup",
+                payment_method="orange_money",
+                reference=payment.pay_token,
+                description=f"Rechargement Orange Money (order {payment.order_id})",
+            )
+        )
 
     payment.status = "successful"
     payment.credited = True
@@ -225,6 +225,20 @@ async def _apply_confirmed_result(db: AsyncSession, payment: Orange_money_paymen
 
     await db.commit()
     return new_balance
+
+
+async def _refresh_from_provider(db: AsyncSession, payment: Orange_money_payments) -> None:
+    """Demande à Orange le statut réel d'un paiement en attente et l'applique."""
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        data = await orange_money.get_payment_status(client, payment.pay_token)
+
+    provider_status = data.get("status")
+    if provider_status == orange_money.STATUS_SUCCESSFUL and not payment.credited:
+        await _apply_confirmed_result(db, payment, provider_txn_id=data.get("txnid"))
+    elif provider_status == orange_money.STATUS_FAILED:
+        payment.status = "failed"
+        payment.failure_reason = data.get("confirmtxnmessage") or data.get("inittxnmessage") or "Paiement refusé ou expiré."
+        await db.commit()
 
 
 @router.get("/status/{order_id}", response_model=PaymentStatusResponse)
@@ -249,20 +263,11 @@ async def check_topup_status(
         raise HTTPException(status_code=404, detail="Paiement introuvable.")
 
     if payment.status == "pending":
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            try:
-                data = await orange_money.get_payment_status(client, payment.pay_token)
-            except orange_money.OrangeMoneyError as exc:
-                logger.error("Échec de la vérification du statut pour %s : %s", order_id, exc.message)
-                raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-        provider_status = data.get("status")
-        if provider_status == orange_money.STATUS_SUCCESSFUL and not payment.credited:
-            await _apply_confirmed_result(db, payment, provider_txn_id=data.get("txnid"))
-        elif provider_status == orange_money.STATUS_FAILED:
-            payment.status = "failed"
-            payment.failure_reason = data.get("confirmtxnmessage") or data.get("inittxnmessage") or "Paiement refusé ou expiré."
-            await db.commit()
+        try:
+            await _refresh_from_provider(db, payment)
+        except orange_money.OrangeMoneyError as exc:
+            logger.error("Échec de la vérification du statut pour %s : %s", order_id, exc.message)
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     await db.refresh(payment)
     passenger_result = await db.execute(select(Passengers).where(Passengers.id == payment.passenger_id))
@@ -272,7 +277,9 @@ async def check_topup_status(
         order_id=payment.order_id,
         status=payment.status,
         amount=payment.amount,
+        purpose=payment.purpose,
         credited=payment.credited,
+        remaining_debt=(fresh_passenger.debt_amount or 0) if fresh_passenger else None,
         new_balance=fresh_passenger.wallet_balance if payment.credited and fresh_passenger else None,
         failure_reason=payment.failure_reason,
     )
@@ -281,24 +288,26 @@ async def check_topup_status(
 @router.post("/webhook")
 async def orange_money_webhook(data: OrangeMoneyCallback, db: AsyncSession = Depends(get_db)):
     """Callback `notifUrl` appelé par Orange Money quand le client confirme
-    (ou rejette) la transaction sur son téléphone. Endpoint public par
-    nature (Orange ne peut pas s'authentifier avec un JWT applicatif) :
-    seule une correspondance avec un payToken de paiement déjà initié côté
-    serveur est vérifiée. Toujours répondre 200 pour éviter des relances
-    inutiles côté Orange, même si le payToken est inconnu."""
+    (ou rejette) la transaction sur son téléphone.
+
+    Endpoint public par nature (Orange ne peut pas s'authentifier avec un JWT
+    applicatif), et le payToken est connu du passager : le statut annoncé dans
+    le corps de la requête n'est donc jamais cru sur parole. L'appel sert
+    seulement de signal pour redemander le statut à Orange. Toujours répondre
+    200 pour éviter des relances inutiles, même si le payToken est inconnu."""
     result = await db.execute(
         select(Orange_money_payments).where(Orange_money_payments.pay_token == data.payToken)
     )
     payment = result.scalar_one_or_none()
     if not payment:
-        logger.warning("Webhook Orange Money reçu pour un payToken inconnu : %s", data.payToken)
+        logger.warning("Webhook Orange Money reçu pour un payToken inconnu")
         return {"received": True}
 
-    if data.status == orange_money.STATUS_SUCCESSFUL and not payment.credited:
-        await _apply_confirmed_result(db, payment, provider_txn_id=data.txnid)
-    elif data.status == orange_money.STATUS_FAILED and payment.status == "pending":
-        payment.status = "failed"
-        payment.failure_reason = data.message or "Paiement refusé ou expiré."
-        await db.commit()
+    if payment.status == "pending":
+        try:
+            await _refresh_from_provider(db, payment)
+        except orange_money.OrangeMoneyError as exc:
+            # Le paiement reste « pending » : le polling de statut prendra le relais.
+            logger.error("Webhook : vérification impossible pour %s : %s", payment.order_id, exc.message)
 
     return {"received": True}

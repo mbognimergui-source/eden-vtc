@@ -63,12 +63,21 @@ TEST_NOTICE = (
     "l'API Orange Money / MTN MoMo."
 )
 
+UNAVAILABLE_NOTICE = "Paiement en ligne momentanément indisponible."
+
 LIVE_NOTICE = "Mode réel — les paiements sont réellement débités."
 
 
 def _env_flag(name: str) -> bool:
     """Lit un drapeau booléen depuis l'environnement."""
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def payment_live_requested() -> bool:
+    """Vrai dès que PAYMENT_LIVE_MODE est activé, même si aucun fournisseur n'est
+    configuré. C'est ce drapeau qui interdit toute simulation : une clé
+    manquante en production ne doit pas rouvrir les paiements fictifs."""
+    return _env_flag("PAYMENT_LIVE_MODE")
 
 
 def _provider_status(provider: str, env_keys: tuple[str, ...]) -> PaymentProviderStatus:
@@ -84,7 +93,7 @@ def _provider_status(provider: str, env_keys: tuple[str, ...]) -> PaymentProvide
 
 def payment_live_mode() -> bool:
     """Indique si l'environnement peut réellement débiter un paiement."""
-    if not _env_flag("PAYMENT_LIVE_MODE"):
+    if not payment_live_requested():
         return False
     return any(
         _provider_status(provider, env_keys).configured
@@ -102,19 +111,19 @@ async def get_payment_config() -> PaymentConfigResponse:
     providers = [
         _provider_status(provider, env_keys) for provider, env_keys in PROVIDER_ENV_KEYS.items()
     ]
-    live_requested = _env_flag("PAYMENT_LIVE_MODE")
+    live_requested = payment_live_requested()
     live = live_requested and any(p.configured for p in providers)
 
     if live_requested and not live:
         logger.warning(
             "PAYMENT_LIVE_MODE est activé mais aucun fournisseur de paiement n'est "
-            "complètement configuré : l'application reste en mode test."
+            "complètement configuré : les paiements sont refusés (ni réels, ni simulés)."
         )
 
     return PaymentConfigResponse(
         live_mode=live,
         live_mode_requested=live_requested,
         mode="live" if live else "test",
-        test_notice=LIVE_NOTICE if live else TEST_NOTICE,
+        test_notice=LIVE_NOTICE if live else UNAVAILABLE_NOTICE if live_requested else TEST_NOTICE,
         providers=providers,
     )

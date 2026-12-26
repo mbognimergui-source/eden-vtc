@@ -19,11 +19,15 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/access", tags=["access-management"])
 
 
+# "agent" : personnel au guichet, autorisé à encaisser les dettes en espèces.
+ASSIGNABLE_ROLES = ("passenger", "driver", "agent", "admin")
+
+
 # --- Pydantic Schemas ---
 
 class RoleAssignRequest(BaseModel):
     target_user_id: str
-    role: str  # "passenger", "driver", "admin"
+    role: str  # cf. ASSIGNABLE_ROLES
     permissions: Optional[str] = "{}"
 
 
@@ -114,8 +118,8 @@ async def assign_role(
     """Assign a role to a user. Admin only."""
     await verify_admin(current_user, db)
 
-    if data.role not in ("passenger", "driver", "admin"):
-        raise HTTPException(status_code=400, detail="Rôle invalide. Valeurs acceptées : passenger, driver, admin")
+    if data.role not in ASSIGNABLE_ROLES:
+        raise HTTPException(status_code=400, detail=f"Rôle invalide. Valeurs acceptées : {', '.join(ASSIGNABLE_ROLES)}")
 
     # Check if user already has this role
     stmt = select(User_roles).where(
@@ -169,7 +173,7 @@ async def update_role(
     if data.is_active is not None:
         role_obj.is_active = data.is_active
     if data.role is not None:
-        if data.role not in ("passenger", "driver", "admin"):
+        if data.role not in ASSIGNABLE_ROLES:
             raise HTTPException(status_code=400, detail="Rôle invalide")
         role_obj.role = data.role
     if data.permissions is not None:

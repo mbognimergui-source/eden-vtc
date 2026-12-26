@@ -10,7 +10,7 @@ import { Switch } from '@/components/ui/switch';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { client } from '@/lib/client';
 import { useToast } from '@/hooks/use-toast';
-import { Shield, UserPlus, Users, ShieldCheck, ShieldX, Car, User, Crown, Search, RefreshCw, AlertTriangle } from 'lucide-react';
+import { Shield, UserPlus, Users, ShieldCheck, ShieldX, Car, User, Crown, Banknote, Search, RefreshCw, AlertTriangle } from 'lucide-react';
 
 interface RoleAssignment {
   id: number;
@@ -24,6 +24,7 @@ interface RoleAssignment {
 const ROLE_CONFIG = {
   admin: { label: 'Administrateur', icon: Crown, color: 'bg-red-100 text-red-800 border-red-200' },
   driver: { label: 'Chauffeur', icon: Car, color: 'bg-blue-100 text-blue-800 border-blue-200' },
+  agent: { label: 'Agent de guichet', icon: Banknote, color: 'bg-amber-100 text-amber-800 border-amber-200' },
   passenger: { label: 'Passager', icon: User, color: 'bg-green-100 text-green-800 border-green-200' },
 };
 
@@ -188,6 +189,11 @@ export default function AccessManagement() {
                           <Car className="w-4 h-4" /> Chauffeur
                         </span>
                       </SelectItem>
+                      <SelectItem value="agent">
+                        <span className="flex items-center gap-2">
+                          <Banknote className="w-4 h-4" /> Agent de guichet
+                        </span>
+                      </SelectItem>
                       <SelectItem value="admin">
                         <span className="flex items-center gap-2">
                           <Crown className="w-4 h-4" /> Administrateur
@@ -203,6 +209,8 @@ export default function AccessManagement() {
                       ? '⚠️ Le rôle Administrateur donne un accès complet à la gestion de la plateforme.'
                       : newRole === 'driver'
                       ? '🚗 Le rôle Chauffeur donne accès au tableau de bord chauffeur et à la gestion des courses.'
+                      : newRole === 'agent'
+                      ? '💵 Le rôle Agent permet d\'encaisser les dettes en espèces depuis la page /guichet.'
                       : '👤 Le rôle Passager permet de commander des courses et gérer le portefeuille.'}
                   </AlertDescription>
                 </Alert>
@@ -277,6 +285,7 @@ export default function AccessManagement() {
             <SelectItem value="all">Tous les rôles</SelectItem>
             <SelectItem value="admin">Administrateurs</SelectItem>
             <SelectItem value="driver">Chauffeurs</SelectItem>
+            <SelectItem value="agent">Agents de guichet</SelectItem>
             <SelectItem value="passenger">Passagers</SelectItem>
           </SelectContent>
         </Select>
