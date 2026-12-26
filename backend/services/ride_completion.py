@@ -7,15 +7,13 @@ Déclenche des alertes admin pour les mouvements importants.
 import logging
 from typing import Optional
 
-from sqlalchemy import select, func, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.rides import Rides
 from models.drivers import Drivers
 from models.passengers import Passengers
-from models.company_accounts import Company_accounts
-from models.cash_register_transactions import Cash_register_transactions
-from models.wallet_transactions import Wallet_transactions
+from services.wallet import charge_ride, lock_passenger
 
 logger = logging.getLogger(__name__)
 
@@ -155,102 +153,35 @@ async def complete_ride_and_transfer(
     payment_info: Optional[dict] = None
 
     if amount > 0:
-        # Trouver le passager via passenger_id de la course
-        passenger_result = await db.execute(
-            select(Passengers).where(Passengers.id == ride.passenger_id)
-        )
-        passenger = passenger_result.scalar_one_or_none()
+        # Trouver le passager via passenger_id de la course (ligne verrouillée)
+        passenger = await lock_passenger(db, Passengers.id == ride.passenger_id)
+        if not passenger:
+            logger.error("Course #%s : passager introuvable, rien n'est encaissé", ride_id)
 
-        # Débit wallet passager
-        # Règle métier : la dette est plafonnée à MAX_DEBT_PER_RIDE (5 000 FCFA) par course
-        actual_debit = 0
-        debt_amount = 0
-        if passenger:
-            wallet_balance = passenger.wallet_balance or 0
-            actual_debit = min(amount, wallet_balance)
-            raw_debt = amount - actual_debit
-            # Plafonner la dette à 5 000 FCFA maximum
-            debt_amount = min(raw_debt, MAX_DEBT_PER_RIDE)
-            passenger.wallet_balance = wallet_balance - actual_debit
-            if debt_amount > 0:
-                passenger.has_pending_debt = True
-                passenger.debt_amount = (passenger.debt_amount or 0) + debt_amount
+        # Règle métier : la dette est plafonnée à MAX_DEBT_PER_RIDE (5 000 FCFA) par course.
+        # Seule la somme débitée entre en caisse ; la dette y entrera à son règlement.
+        charge = await charge_ride(db, passenger, ride_id, amount, max_debt=MAX_DEBT_PER_RIDE)
+        actual_debit = charge["debited"]
+        debt_amount = charge["debt"]
+        encours_balance = charge["encours_balance"]
+        caisse_balance = charge["caisse_balance"]
+        if passenger and actual_debit + debt_amount < amount:
+            logger.warning(
+                "Course #%s : %s FCFA au-delà du plafond de dette, ni débités ni dus",
+                ride_id,
+                amount - actual_debit - debt_amount,
+            )
 
         # Mise à jour course
         ride.final_price = amount
         ride.payment_status = "paid" if debt_amount == 0 else "debt"
-
-        # Comptes entreprise
-        encours_result = await db.execute(
-            select(Company_accounts).where(Company_accounts.account_type == "encours")
-        )
-        encours = encours_result.scalar_one_or_none()
-        if not encours:
-            encours = Company_accounts(
-                account_type="encours", balance=0, label="Compte des Encours",
-                last_updated_reason="Création automatique"
-            )
-            db.add(encours)
-            await db.flush()
-
-        caisse_result = await db.execute(
-            select(Company_accounts).where(Company_accounts.account_type == "caisse")
-        )
-        caisse = caisse_result.scalar_one_or_none()
-        if not caisse:
-            caisse = Company_accounts(
-                account_type="caisse", balance=0, label="Compte Caisse",
-                last_updated_reason="Création automatique"
-            )
-            db.add(caisse)
-            await db.flush()
-
-        # Mouvements comptables
-        encours.balance = max(0, (encours.balance or 0) - actual_debit)
-        encours.last_updated_reason = f"Paiement course #{ride_id}"
-        caisse.balance = (caisse.balance or 0) + amount
-        caisse.last_updated_reason = f"Recette course #{ride_id}"
-
-        # Transaction wallet
-        if passenger and actual_debit > 0:
-            wallet_txn = Wallet_transactions(
-                passenger_id=passenger.id,
-                amount=actual_debit,
-                type="debit",
-                reference=f"RIDE-{ride_id}",
-                description=f"Paiement course #{ride_id} - {amount} FCFA",
-            )
-            db.add(wallet_txn)
-
-        # Transactions caisse
-        encours_txn = Cash_register_transactions(
-            account_type="encours",
-            operation="debit",
-            amount=actual_debit,
-            ride_id=ride_id,
-            passenger_id=passenger.id if passenger else None,
-            description=f"Débit wallet pour course #{ride_id}",
-            balance_after=encours.balance,
-        )
-        db.add(encours_txn)
-
-        caisse_txn = Cash_register_transactions(
-            account_type="caisse",
-            operation="credit",
-            amount=amount,
-            ride_id=ride_id,
-            passenger_id=passenger.id if passenger else None,
-            description=f"Recette validée course #{ride_id}",
-            balance_after=caisse.balance,
-        )
-        db.add(caisse_txn)
 
         payment_info = {
             "amount": amount,
             "currency": "XAF",
             "actual_debit": actual_debit,
             "debt_created": debt_amount,
-            "caisse_balance": caisse.balance,
+            "caisse_balance": caisse_balance,
             "price_source": "server",
             "price_breakdown": price_breakdown,
         }
@@ -267,11 +198,11 @@ async def complete_ride_and_transfer(
                     alert_type="large_transaction",
                     severity="warning",
                     title="Transaction importante",
-                    message=f"Course #{ride_id} : reversement de {amount} FCFA en caisse",
+                    message=f"Course #{ride_id} : {amount} FCFA, dont {actual_debit} FCFA encaissés",
                     amount=amount,
                     ride_id=ride_id,
                     passenger_id=passenger.id if passenger else None,
-                    details={"caisse_balance": caisse.balance, "type": "ride_completion"},
+                    details={"caisse_balance": caisse_balance, "type": "ride_completion"},
                 )
 
             # Alerte dette créée
@@ -290,14 +221,14 @@ async def complete_ride_and_transfer(
                 )
 
             # Alerte encours bas
-            if encours.balance < LOW_ENCOURS_THRESHOLD:
+            if encours_balance < LOW_ENCOURS_THRESHOLD:
                 await create_cash_alert(
                     db,
                     alert_type="low_encours",
                     severity="critical",
                     title="Encours très bas",
-                    message=f"Le compte encours est à {encours.balance} FCFA (seuil : {LOW_ENCOURS_THRESHOLD} FCFA)",
-                    amount=encours.balance,
+                    message=f"Le compte encours est à {encours_balance} FCFA (seuil : {LOW_ENCOURS_THRESHOLD} FCFA)",
+                    amount=encours_balance,
                     details={"threshold": LOW_ENCOURS_THRESHOLD},
                 )
     except Exception as alert_err:

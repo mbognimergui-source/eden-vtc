@@ -336,7 +336,7 @@ async def test_simulated_debt_payment_is_labelled(env):
 async def test_simulated_topup_pays_debt_first_and_is_blocked_live(env):
     r = await env.client.post(TOPUP, json={"amount": 5000})
     assert r.json()["simulated"] is True
-    assert await env.state() == (2000, 0, False, 0)
+    assert await env.state() == (2000, 0, False, 3000)  # la dette réglée entre en caisse
     assert (await env.all(Wallet_transactions))[0].description.startswith("[TEST]")
 
     env.live()

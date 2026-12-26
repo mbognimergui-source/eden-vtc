@@ -37,6 +37,7 @@ interface Summary {
   total_fonds: number;
   today_transactions: number;
   today_revenue: number;
+  uncollected_ride_credits?: number;
 }
 
 export default function CashRegisterPanel() {
@@ -134,7 +135,7 @@ export default function CashRegisterPanel() {
               {formatPrice(summary?.caisse || 0)}
             </p>
             <p className="text-xs text-[hsl(45,65%,37%)] mt-1">
-              Recettes reversées après validation
+              Argent reçu : courses débitées et dettes réglées
             </p>
             {accounts.find(a => a.type === 'caisse')?.last_updated_reason && (
               <p className="text-[10px] text-[hsl(45,65%,47%)] mt-2 italic">
@@ -170,6 +171,14 @@ export default function CashRegisterPanel() {
           </CardContent>
         </Card>
       </div>
+
+      {(summary?.uncollected_ride_credits ?? 0) > 0 && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          <strong>Solde de caisse à vérifier.</strong> D'anciennes courses à crédit y ont été comptées en entier :{' '}
+          jusqu'à {formatPrice(summary?.uncollected_ride_credits || 0)} n'avaient pas été débités des portefeuilles.
+          Aucune écriture n'a été modifiée.
+        </div>
+      )}
 
       {/* Notifications / Alertes */}
       <CashAlertNotifications />
