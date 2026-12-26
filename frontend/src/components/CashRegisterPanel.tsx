@@ -7,6 +7,7 @@ import { client } from '@/lib/client';
 import { useCountryTariff } from '@/hooks/useCountryTariff';
 import { Wallet, TrendingUp, ArrowDownRight, ArrowUpRight, RefreshCw, Loader2, Clock, Building2 } from 'lucide-react';
 import CashAlertNotifications from './CashAlertNotifications';
+import CashDebtPayment from './CashDebtPayment';
 
 interface Account {
   id: number;
@@ -172,6 +173,8 @@ export default function CashRegisterPanel() {
 
       {/* Notifications / Alertes */}
       <CashAlertNotifications />
+
+      <CashDebtPayment onPaid={loadData} />
 
       {/* Transactions */}
       <Card>

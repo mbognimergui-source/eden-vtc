@@ -8,7 +8,7 @@ import { useAuth } from '@/hooks/useAuth';
 
 interface RouteGuardProps {
   children: React.ReactNode;
-  requiredRole?: 'admin' | 'driver' | 'passenger';
+  requiredRole?: 'admin' | 'driver' | 'agent' | 'passenger';
   fallbackMessage?: string;
 }
 
@@ -48,6 +48,8 @@ export default function RouteGuard({ children, requiredRole, fallbackMessage }: 
           if (requiredRole === 'admin' && rolesRes.data.is_admin) {
             setState('authenticated');
           } else if (requiredRole === 'driver' && (rolesRes.data.is_driver || rolesRes.data.is_admin)) {
+            setState('authenticated');
+          } else if (requiredRole === 'agent' && (roles.includes('agent') || rolesRes.data.is_admin)) {
             setState('authenticated');
           } else if (requiredRole === 'passenger') {
             setState('authenticated'); // Everyone can be a passenger
@@ -113,6 +115,7 @@ export default function RouteGuard({ children, requiredRole, fallbackMessage }: 
     const roleLabels: Record<string, string> = {
       admin: 'Administrateur',
       driver: 'Chauffeur',
+      agent: 'Agent de guichet',
       passenger: 'Passager',
     };
 

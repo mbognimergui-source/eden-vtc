@@ -192,7 +192,7 @@ async def get_user_roles(
 @router.post("", response_model=User_rolesResponse, status_code=201)
 async def create_user_roles(
     data: User_rolesData,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Create a new user_roles"""
@@ -217,7 +217,7 @@ async def create_user_roles(
 @router.post("/batch", response_model=List[User_rolesResponse], status_code=201)
 async def create_user_roless_batch(
     request: User_rolesBatchCreateRequest,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Create multiple user_roless in a single request"""
@@ -243,7 +243,7 @@ async def create_user_roless_batch(
 @router.put("/batch", response_model=List[User_rolesResponse])
 async def update_user_roless_batch(
     request: User_rolesBatchUpdateRequest,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Update multiple user_roless in a single request (requires ownership)"""
@@ -272,7 +272,7 @@ async def update_user_roless_batch(
 async def update_user_roles(
     id: int,
     data: User_rolesUpdateData,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Update an existing user_roles (requires ownership)"""
@@ -302,7 +302,7 @@ async def update_user_roles(
 @router.delete("/batch")
 async def delete_user_roless_batch(
     request: User_rolesBatchDeleteRequest,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Delete multiple user_roless by their IDs (requires ownership)"""
@@ -328,7 +328,7 @@ async def delete_user_roless_batch(
 @router.delete("/{id}")
 async def delete_user_roles(
     id: int,
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a single user_roles by ID (requires ownership)"""

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.database import get_db
-from dependencies.auth import get_current_user
+from dependencies.auth import get_admin_user, get_current_user
 from schemas.auth import UserResponse
 from services.wallet_transactions import Wallet_transactionsService
 
@@ -197,7 +197,7 @@ async def get_wallet_transactions(
 async def create_wallet_transactions(
     data: Wallet_transactionsData,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Create a new wallet_transactions"""
     logger.debug(f"Creating new wallet_transactions with data: {data}")
@@ -222,7 +222,7 @@ async def create_wallet_transactions(
 async def create_wallet_transactionss_batch(
     request: Wallet_transactionsBatchCreateRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Create multiple wallet_transactionss in a single request"""
     logger.debug(f"Batch creating {len(request.items)} wallet_transactionss")
@@ -248,7 +248,7 @@ async def create_wallet_transactionss_batch(
 async def update_wallet_transactionss_batch(
     request: Wallet_transactionsBatchUpdateRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Update multiple wallet_transactionss in a single request"""
     logger.debug(f"Batch updating {len(request.items)} wallet_transactionss")
@@ -277,7 +277,7 @@ async def update_wallet_transactions(
     id: int,
     data: Wallet_transactionsUpdateData,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Update an existing wallet_transactions"""
     logger.debug(f"Updating wallet_transactions {id} with data: {data}")
@@ -307,7 +307,7 @@ async def update_wallet_transactions(
 async def delete_wallet_transactionss_batch(
     request: Wallet_transactionsBatchDeleteRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Delete multiple wallet_transactionss by their IDs"""
     logger.debug(f"Batch deleting {len(request.ids)} wallet_transactionss")
@@ -333,7 +333,7 @@ async def delete_wallet_transactionss_batch(
 async def delete_wallet_transactions(
     id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: UserResponse = Depends(get_current_user),
+    current_user: UserResponse = Depends(get_admin_user),
 ):
     """Delete a single wallet_transactions by ID"""
     logger.debug(f"Deleting wallet_transactions with id: {id}")

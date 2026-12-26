@@ -34,7 +34,10 @@ La zone actuellement desservie est limitée à Douala dans un rayon de 35 km. Le
   - Gestion du solde, de la dette et des alertes.
   - Rechargement simulé par défaut (mode test), signalé comme tel côté client.
   - Rechargement réel via Orange Money (OMAPI Merchant Payment) : le client confirme sur son téléphone, le portefeuille n'est crédité qu'après confirmation par Orange (jamais sur la foi d'un montant envoyé par le client).
-  - Intégration MTN MoMo non encore branchée.
+  - Règlement de dette en mode réel : la dette ne baisse qu'après confirmation d'Orange Money, ou après validation d'espèces par un administrateur ou un agent (page `/guichet`, numéro de reçu unique).
+  - Dès que `PAYMENT_LIVE_MODE` est activé, toute simulation est refusée, même si aucun fournisseur n'est configuré. Sans ce drapeau, les règlements sont simulés et préfixés `[TEST]` : ne jamais laisser une instance publique dans ce mode.
+  - Le solde et la dette ne sont pas modifiables par l'API CRUD des passagers.
+  - Intégration MTN MoMo non encore branchée (refusée en mode réel).
 - **Administration et sécurité**
   - Authentification JWT applicative conservée.
   - Ancien parcours navigateur SSO/OIDC retiré, avec routes historiques refusées explicitement.

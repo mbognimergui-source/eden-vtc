@@ -12,6 +12,7 @@ import MyRides from './pages/MyRides';
 import Feedback from './pages/Feedback';
 import DriverDashboard from './pages/DriverDashboard';
 import AdminDashboard from './pages/AdminDashboard';
+import AgentCash from './pages/AgentCash';
 import PhoneLogin from './pages/PhoneLogin';
 import AuthError from './pages/AuthError';
 import Welcome from './pages/Welcome';
@@ -47,6 +48,11 @@ const AppRoutes = () => (
     <Route path="/admin" element={
       <RouteGuard requiredRole="admin" fallbackMessage="Seuls les administrateurs EDEN VTC peuvent accéder à la gestion de la plateforme.">
         <AdminDashboard />
+      </RouteGuard>
+    } />
+    <Route path="/guichet" element={
+      <RouteGuard requiredRole="agent" fallbackMessage="Seuls les agents et administrateurs EDEN VTC peuvent encaisser des espèces.">
+        <AgentCash />
       </RouteGuard>
     } />
     <Route path="/setup-access" element={<SetupAccess />} />

@@ -21,9 +21,20 @@ async function parseJsonOrThrow(response: Response) {
     // réponse vide/non-JSON : on retombe sur le statut HTTP
   }
   if (!response.ok) {
-    throw new Error(body?.detail || `Erreur Orange Money (HTTP ${response.status})`);
+    // FastAPI renvoie une liste (et non un texte) pour les erreurs de validation.
+    throw new Error((typeof body?.detail === 'string' && body.detail) || `Erreur de paiement (HTTP ${response.status})`);
   }
   return body;
+}
+
+/** Requête JSON authentifiée : GET sans corps, POST avec. */
+export async function paymentRequest(path: string, body?: unknown) {
+  const response = await fetch(`${apiBaseUrl === '/' ? '' : apiBaseUrl}${path}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: authHeaders(),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return parseJsonOrThrow(response);
 }
 
 export interface OrangeMoneyTopupResult {
@@ -37,26 +48,19 @@ export interface OrangeMoneyStatusResult {
   order_id: string;
   status: 'pending' | 'successful' | 'failed';
   amount: number;
+  purpose: 'topup' | 'debt_payment';
   credited: boolean;
   new_balance: number | null;
+  remaining_debt: number | null;
   failure_reason: string | null;
 }
 
 export async function initiateOrangeMoneyTopup(amount: number): Promise<OrangeMoneyTopupResult> {
-  const response = await fetch(`${apiBaseUrl === '/' ? '' : apiBaseUrl}/api/v1/payments/orange-money/topup`, {
-    method: 'POST',
-    headers: authHeaders(),
-    body: JSON.stringify({ amount }),
-  });
-  return parseJsonOrThrow(response);
+  return paymentRequest('/api/v1/payments/orange-money/topup', { amount });
 }
 
 export async function checkOrangeMoneyStatus(orderId: string): Promise<OrangeMoneyStatusResult> {
-  const response = await fetch(
-    `${apiBaseUrl === '/' ? '' : apiBaseUrl}/api/v1/payments/orange-money/status/${encodeURIComponent(orderId)}`,
-    { headers: authHeaders() }
-  );
-  return parseJsonOrThrow(response);
+  return paymentRequest(`/api/v1/payments/orange-money/status/${encodeURIComponent(orderId)}`);
 }
 
 /**
