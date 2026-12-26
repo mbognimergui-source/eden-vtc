@@ -14,6 +14,7 @@ import { useCountryTariff } from '@/hooks/useCountryTariff';
 import BottomNav from '@/components/BottomNav';
 import DebtAlertBanner from '@/components/DebtAlertBanner';
 import { initiateOrangeMoneyTopup, pollOrangeMoneyStatus } from '@/lib/orangeMoney';
+import { initiateMtnMomoTopup, pollMtnMomoStatus, reconcileMtnMomoTopups } from '@/lib/mtnMomo';
 
 interface PaymentConfig {
   live_mode: boolean;
@@ -40,13 +41,34 @@ export default function Wallet() {
   const [awaitingConfirmation, setAwaitingConfirmation] = useState(false);
 
   const liveMode = paymentConfig?.live_mode ?? false;
-  const orangeMoneyLive =
-    liveMode && paymentConfig?.providers.some((p) => p.provider === 'orange_money' && p.configured);
+  const isProviderLive = (provider: string) =>
+    liveMode && !!paymentConfig?.providers.some((p) => p.provider === provider && p.configured);
+  const orangeMoneyLive = isProviderLive('orange_money');
+  const mtnMomoLive = isProviderLive('mtn_momo');
+  // En mode réel, un opérateur sans clés ne doit pas retomber sur le
+  // rechargement simulé : il créditerait un solde sans paiement.
+  const providerUnavailable =
+    liveMode &&
+    ((topupMethod === 'orange_money' && !orangeMoneyLive) || (topupMethod === 'mtn_momo' && !mtnMomoLive));
 
   useEffect(() => {
     loadData();
     loadPaymentConfig();
   }, []);
+
+  // Un paiement validé après fermeture de l'application est repris ici.
+  useEffect(() => {
+    if (!mtnMomoLive) return;
+    reconcileMtnMomoTopups()
+      .then(({ credited_count, credited_amount }) => {
+        if (credited_count > 0) {
+          toast({ title: `Rechargement MTN MoMo confirmé : ${formatPrice(credited_amount)}` });
+          loadData();
+        }
+      })
+      .catch((e) => console.error('Failed to reconcile MTN MoMo topups', e));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mtnMomoLive]);
 
   const loadPaymentConfig = async () => {
     try {
@@ -88,6 +110,14 @@ export default function Wallet() {
 
     if (topupMethod === 'orange_money' && orangeMoneyLive) {
       await handleOrangeMoneyTopup(amount);
+      return;
+    }
+    if (topupMethod === 'mtn_momo' && mtnMomoLive) {
+      await handleMtnMomoTopup(amount);
+      return;
+    }
+    if (providerUnavailable) {
+      toast({ title: 'Ce mode de paiement n\'est pas encore disponible.', variant: 'destructive' });
       return;
     }
 
@@ -172,6 +202,36 @@ export default function Wallet() {
       }
     } catch (e: any) {
       toast({ title: e?.message || 'Erreur Orange Money', variant: 'destructive' });
+    } finally {
+      setLoading(false);
+      setAwaitingConfirmation(false);
+    }
+  };
+
+  const handleMtnMomoTopup = async (amount: number) => {
+    setLoading(true);
+    try {
+      const { order_id } = await initiateMtnMomoTopup(amount);
+      toast({ title: 'Confirmez le paiement sur votre téléphone MTN MoMo…' });
+      setLoading(false);
+      setAwaitingConfirmation(true);
+
+      const result = await pollMtnMomoStatus(order_id);
+
+      if (result.status === 'successful') {
+        setTopupAmount('');
+        toast({ title: 'Rechargement MTN MoMo confirmé !' });
+        loadData();
+      } else if (result.status === 'failed') {
+        toast({ title: result.failure_reason || 'Paiement refusé ou expiré.', variant: 'destructive' });
+      } else {
+        toast({
+          title: 'Confirmation non reçue à temps. Si vous avez été débité, rouvrez cette page : votre solde sera mis à jour.',
+          variant: 'destructive',
+        });
+      }
+    } catch (e: any) {
+      toast({ title: e?.message || 'Erreur MTN MoMo', variant: 'destructive' });
     } finally {
       setLoading(false);
       setAwaitingConfirmation(false);
@@ -391,7 +451,7 @@ export default function Wallet() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            {!orangeMoneyLive && (
+            {!liveMode && (
               <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-900">
                 <span className="font-semibold">Mode test</span> — aucun paiement réel n'est débité.
                 Les rechargements et régularisations sont simulés pour la démonstration.
@@ -401,6 +461,17 @@ export default function Wallet() {
               <div className="rounded-xl border border-orange-300 bg-orange-50 px-3 py-2.5 text-sm text-orange-900 flex items-center gap-2">
                 <Smartphone className="w-4 h-4 shrink-0" />
                 <span>Paiement réel Orange Money : vous devrez confirmer sur votre téléphone.</span>
+              </div>
+            )}
+            {mtnMomoLive && topupMethod === 'mtn_momo' && (
+              <div className="rounded-xl border border-yellow-300 bg-yellow-50 px-3 py-2.5 text-sm text-yellow-900 flex items-center gap-2">
+                <Smartphone className="w-4 h-4 shrink-0" />
+                <span>Paiement réel MTN MoMo : vous aurez 5 minutes pour confirmer sur votre téléphone.</span>
+              </div>
+            )}
+            {providerUnavailable && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-900">
+                Ce mode de paiement n'est pas encore disponible.
               </div>
             )}
             <div className="grid grid-cols-3 gap-2">
@@ -440,7 +511,7 @@ export default function Wallet() {
             </div>
             <Button
               onClick={handleTopup}
-              disabled={loading || awaitingConfirmation}
+              disabled={loading || awaitingConfirmation || providerUnavailable}
               className="w-full bg-[hsl(45,65%,47%)] hover:bg-[hsl(45,65%,52%)] text-[hsl(195,50%,10%)] font-semibold"
             >
               {awaitingConfirmation ? (
