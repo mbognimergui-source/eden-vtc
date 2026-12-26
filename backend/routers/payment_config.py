@@ -18,22 +18,19 @@ import os
 from fastapi import APIRouter
 from pydantic import BaseModel
 
+from services.mtn_momo import REQUIRED_ENV_KEYS as MTN_MOMO_REQUIRED_ENV_KEYS
 from services.orange_money import REQUIRED_ENV_KEYS as ORANGE_MONEY_REQUIRED_ENV_KEYS
 
 router = APIRouter(prefix="/api/v1/payment", tags=["payment-config"])
 logger = logging.getLogger(__name__)
 
 # Identifiants attendus par fournisseur. Un fournisseur est considéré comme
-# configuré uniquement si TOUTES ses variables sont renseignées. Pour Orange
-# Money, la liste vient de services/orange_money.py (source unique de vérité)
-# pour éviter que les deux listes divergent.
+# configuré uniquement si TOUTES ses variables sont renseignées. Chaque liste
+# vient du service du fournisseur (source unique de vérité) pour éviter toute
+# divergence.
 PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "orange_money": ORANGE_MONEY_REQUIRED_ENV_KEYS,
-    "mtn_momo": (
-        "MTN_MOMO_SUBSCRIPTION_KEY",
-        "MTN_MOMO_API_USER",
-        "MTN_MOMO_API_KEY",
-    ),
+    "mtn_momo": MTN_MOMO_REQUIRED_ENV_KEYS,
 }
 
 
